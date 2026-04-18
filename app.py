@@ -1,3 +1,5 @@
+import os
+from pathlib import Path
 import fitz  # PyMuPDF
 from sentence_transformers import SentenceTransformer
 import faiss
@@ -6,7 +8,7 @@ from gigachat import GigaChat
 import streamlit as st
 
 
-# --- Чтение PDF ---
+# --- Чтение одного PDF ---
 def load_pdf(path: str) -> str:
     doc = fitz.open(path)
     text = ""
@@ -16,7 +18,7 @@ def load_pdf(path: str) -> str:
     return text
 
 
-# --- Разбиение текста ---
+# --- Разбиение текста на чанки ---
 def chunk_text(text: str, chunk_size: int = 500) -> list[str]:
     chunks = []
     for i in range(0, len(text), chunk_size):
@@ -26,35 +28,70 @@ def chunk_text(text: str, chunk_size: int = 500) -> list[str]:
     return chunks
 
 
+# --- Загрузка всех PDF из папки ---
+def load_all_pdfs(folder_path: str) -> list[dict]:
+    all_chunks = []
+
+    folder = Path(folder_path)
+    pdf_files = sorted(folder.glob("*.pdf"))
+
+    for pdf_file in pdf_files:
+        try:
+            text = load_pdf(str(pdf_file))
+            chunks = chunk_text(text)
+
+            for chunk in chunks:
+                all_chunks.append({
+                    "source": pdf_file.name,
+                    "text": chunk
+                })
+
+        except Exception as e:
+            st.warning(f"Не удалось обработать файл {pdf_file.name}: {e}")
+
+    return all_chunks
+
+
 # --- Поиск ---
-def search(query: str, model, index, chunks: list[str], k: int = 3) -> list[str]:
+def search(query: str, model, index, chunk_records: list[dict], k: int = 3) -> list[dict]:
     q_emb = model.encode([query])
     q_emb = np.array(q_emb, dtype="float32")
+
     _, indices = index.search(q_emb, k=k)
-    return [chunks[i] for i in indices[0] if 0 <= i < len(chunks)]
+
+    results = []
+    for i in indices[0]:
+        if 0 <= i < len(chunk_records):
+            results.append(chunk_records[i])
+
+    return results
 
 
 # --- Streamlit UI ---
-st.set_page_config(page_title="RAG по книге", page_icon="📚")
-st.title("📚 RAG по книге")
+st.set_page_config(page_title="RAG по книгам", page_icon="📚")
+st.title("📚 RAG по нескольким PDF")
 
-# --- Загрузка книги ---
-BOOK_PATH = "books/book1.pdf"
+BOOKS_FOLDER = "books"
 
-try:
-    text = load_pdf(BOOK_PATH)
-except Exception as e:
-    st.error(f"Ошибка загрузки PDF: {e}")
+if not os.path.exists(BOOKS_FOLDER):
+    st.error(f"Папка '{BOOKS_FOLDER}' не найдена.")
     st.stop()
 
-chunks = chunk_text(text)
+# --- Загрузка PDF ---
+with st.spinner("Загружаю PDF-файлы..."):
+    chunk_records = load_all_pdfs(BOOKS_FOLDER)
 
-if not chunks:
-    st.error("Не удалось получить текст из PDF.")
+if not chunk_records:
+    st.error("Не удалось получить текст ни из одного PDF.")
     st.stop()
+
+st.success(f"Загружено файлов: {len(list(Path(BOOKS_FOLDER).glob('*.pdf')))}")
+st.info(f"Всего фрагментов: {len(chunk_records)}")
+
+chunks = [item["text"] for item in chunk_records]
 
 # --- Эмбеддинги ---
-with st.spinner("Загружается модель эмбеддингов..."):
+with st.spinner("Загружается модель эмбеддингов и строится индекс..."):
     model = SentenceTransformer("all-MiniLM-L6-v2")
     embeddings = model.encode(chunks)
     embeddings = np.array(embeddings, dtype="float32")
@@ -66,7 +103,7 @@ index.add(embeddings)
 
 # --- GigaChat ---
 giga = GigaChat(
-    credentials="MDE5ZDgyYTUtMjRhOC03NWNhLWJiN2YtMWEwMTg3NzExOWJjOjY5N2IyMTc1LTExZTgtNDlhZi1iY2YxLTdhZDU4N2ZjOTgzYw==",
+    credentials="ТВОИ_ДАННЫЕ_СЮДА",
     verify_ssl_certs=False
 )
 
@@ -74,8 +111,13 @@ query = st.text_input("Задай вопрос")
 
 if query and query.strip():
     with st.spinner("Ищу ответ..."):
-        context_chunks = search(query.strip(), model, index, chunks, k=3)
-        context = "\n\n".join(context_chunks)
+        found_chunks = search(query.strip(), model, index, chunk_records, k=3)
+
+        context_parts = []
+        for item in found_chunks:
+            context_parts.append(f"Источник: {item['source']}\nТекст: {item['text']}")
+
+        context = "\n\n".join(context_parts)
 
         prompt = f"""
 Ты отвечаешь строго по предоставленному тексту.
@@ -96,9 +138,10 @@ if query and query.strip():
             st.write(answer)
 
             with st.expander("Показать найденные фрагменты"):
-                for i, chunk in enumerate(context_chunks, 1):
-                    st.markdown(f"**Фрагмент {i}:**")
-                    st.write(chunk)
+                for i, item in enumerate(found_chunks, 1):
+                    st.markdown(f"**Фрагмент {i}**")
+                    st.markdown(f"**Источник:** {item['source']}")
+                    st.write(item["text"])
                     st.markdown("---")
 
         except Exception as e:
